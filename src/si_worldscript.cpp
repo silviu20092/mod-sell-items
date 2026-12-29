@@ -20,6 +20,8 @@ public:
         sModUtils->SetSellTradeGoods(sConfigMgr->GetOption<bool>("SellItems.SellTradeGoods", false));
         sModUtils->SetSellQuestItems(sConfigMgr->GetOption<bool>("SellItems.SellQuestItems", false));
 
+        sModUtils->SetLockedAccounts(sConfigMgr->GetOption<std::string>("SellItems.LockEquippedAccounts", ""));
+
         sModUtils->BuildItemQualityColorIdentifier();
     }
 };

@@ -80,6 +80,17 @@ SellItems.SellTradeGoods = 0
 SellItems.SellQuestItems = 0
 
 #
+#    SellItems.LockEquippedAccounts
+#        Description: Comma-separated account names (case-insensitive)
+#                     that can never turn on "Search equipped" or "Sell quest items".
+#                     The values above are only per-player DEFAULTS now; each player
+#                     toggles them in the Item Seller "Features" page.
+#                     "Search equipped" is always off by default for every player.
+#        Default:     "" (none)
+
+SellItems.LockEquippedAccounts = ""
+
+#
 #    SellItems.ItemQualityColorIdentifier.XXXX
 #        Description: Identify item quality (poor, normal, rare, epic etc) using specific words.
 #        Example: .sell grey = will sell "Poor" quality items, aka. grey items

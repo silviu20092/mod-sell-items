@@ -7,6 +7,9 @@
 #include "Config.h"
 #include "Player.h"
 #include "ModUtils.h"
+#include "AccountMgr.h"
+#include "WorldSession.h"
+#include "Tokenize.h"
 
 ModUtils::ModUtils()
 {
@@ -26,6 +29,99 @@ ModUtils* ModUtils::instance()
 {
     static ModUtils instance;
     return &instance;
+}
+
+// ---------------------------------------------------------------- Per-player feature toggles
+static constexpr char const* SI_SETTING_SOURCE = "mod-sell-items";
+
+bool ModUtils::ConfDefault(SellItemsFeature feature) const
+{
+    switch (feature)
+    {
+        case SI_FEAT_BANK:        return searchBank;
+        case SI_FEAT_BANK_BAGS:   return searchBankBags;
+        case SI_FEAT_KEYRING:     return searchKeyring;
+        case SI_FEAT_EQUIPPED:    return searchEquipped;
+        case SI_FEAT_BACKPACK:    return searchBackpack;
+        case SI_FEAT_BAGS:        return searchBags;
+        case SI_FEAT_TRADE_GOODS: return sellTradeGoods;
+        case SI_FEAT_QUEST_ITEMS: return sellQuestItems;
+        default:                  return false;
+    }
+}
+
+void ModUtils::SetLockedAccounts(std::string const& csv)
+{
+    {
+        std::lock_guard<std::mutex> guard(lockCacheMutex);
+        lockCache.clear();
+    }
+    lockedAccounts.clear();
+    for (std::string_view tok : Acore::Tokenize(csv, ',', false))
+    {
+        std::string name(tok);
+        name.erase(0, name.find_first_not_of(" \t"));
+        name.erase(name.find_last_not_of(" \t") + 1);
+        if (name.empty())
+            continue;
+        std::transform(name.begin(), name.end(), name.begin(), ::toupper);
+        lockedAccounts.insert(name);
+    }
+}
+
+bool ModUtils::IsFeatureLocked(Player const* player, SellItemsFeature feature) const
+{
+    if (feature != SI_FEAT_EQUIPPED && feature != SI_FEAT_QUEST_ITEMS)
+        return false;
+    if (!player || !player->GetSession())
+        return true;
+    uint32 accountId = player->GetSession()->GetAccountId();
+    {
+        std::lock_guard<std::mutex> guard(lockCacheMutex);
+        auto it = lockCache.find(accountId);
+        if (it != lockCache.end())
+            return it->second;
+    }
+    std::string acc;
+    bool locked = true;                    // unknown account: fail safe (locked)
+    if (AccountMgr::GetName(accountId, acc))
+    {
+        std::transform(acc.begin(), acc.end(), acc.begin(), ::toupper);
+        locked = lockedAccounts.count(acc) != 0;
+    }
+    std::lock_guard<std::mutex> guard(lockCacheMutex);
+    lockCache[accountId] = locked;
+    return locked;
+}
+
+bool ModUtils::Feature(Player* player, SellItemsFeature feature) const
+{
+    if (!player || feature == 0 || feature >= SI_FEAT_MAX)
+        return false;
+    if (IsFeatureLocked(player, feature))
+        return false;
+    uint32 v = player->GetPlayerSetting(SI_SETTING_SOURCE, feature).value;
+    if (v == 1)
+        return true;
+    if (v == 2)
+        return false;
+    // equipped: never on by default for a player, whatever the conf says (16.3 guard 1)
+    if (feature == SI_FEAT_EQUIPPED)
+        return false;
+    return ConfDefault(feature);
+}
+
+void ModUtils::ToggleFeature(Player* player, SellItemsFeature feature)
+{
+    if (!player || feature == 0 || feature >= SI_FEAT_MAX || IsFeatureLocked(player, feature))
+        return;
+    bool now = Feature(player, feature);
+    player->UpdatePlayerSetting(SI_SETTING_SOURCE, feature, now ? 2 : 1);
+}
+
+bool ModUtils::IsEquippedItem(Item const* item)
+{
+    return item && item->GetBagSlot() == INVENTORY_SLOT_BAG_0 && item->GetSlot() < EQUIPMENT_SLOT_END;
 }
 
 std::string ModUtils::ToLower(const std::string& text)
@@ -114,10 +210,13 @@ std::string ModUtils::ItemLink(const Player* player, uint32 entry, int32 randomP
 
 void ModUtils::SellItem(Player* player, Item* item, const ItemTemplate* itemTemplate, uint32& totalSellPrice, uint32& totalCount)
 {
-    if (!GetSellTradeGoods() && itemTemplate->Class == ITEM_CLASS_TRADE_GOODS)
+    if (!Feature(player, SI_FEAT_TRADE_GOODS) && itemTemplate->Class == ITEM_CLASS_TRADE_GOODS)
         return;
 
-    if (!GetSellQuestItems() && itemTemplate->Class == ITEM_CLASS_QUEST)
+    if (!Feature(player, SI_FEAT_QUEST_ITEMS) && itemTemplate->Class == ITEM_CLASS_QUEST)
+        return;
+
+    if (IsEquippedItem(item))              // 16.3 guard 4: worn gear never goes through a bulk sell
         return;
 
     if (itemTemplate->SellPrice <= 0)
@@ -164,7 +263,7 @@ bool ModUtils::SellItemsOfQuality(Player* player, uint32 quality)
     uint32 soldItems = 0;
 
     // check in Backpack (main bag)
-    if (GetSearchBackpack())
+    if (Feature(player, SI_FEAT_BACKPACK))
     {
         for (uint8 i = INVENTORY_SLOT_ITEM_START; i < INVENTORY_SLOT_ITEM_END; i++)
         {
@@ -178,7 +277,7 @@ bool ModUtils::SellItemsOfQuality(Player* player, uint32 quality)
     }
 
     // check in the 4-bag slots
-    if (GetSearchBags())
+    if (Feature(player, SI_FEAT_BAGS))
     {
         for (uint8 i = INVENTORY_SLOT_BAG_START; i < INVENTORY_SLOT_BAG_END; i++)
         {
@@ -198,7 +297,7 @@ bool ModUtils::SellItemsOfQuality(Player* player, uint32 quality)
     }
 
     // check in keyring slots
-    if (GetSearchKeyring())
+    if (Feature(player, SI_FEAT_KEYRING))
     {
         for (uint8 i = KEYRING_SLOT_START; i < KEYRING_SLOT_END; ++i)
         {
@@ -211,22 +310,10 @@ bool ModUtils::SellItemsOfQuality(Player* player, uint32 quality)
         }
     }
 
-    // check in equipped items
-    if (GetSearchEquipped())
-    {
-        for (uint8 i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; i++)
-        {
-            if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, i))
-            {
-                ItemTemplate const* itemTemplate = sObjectMgr->GetItemTemplate(item->GetEntry());
-                if (itemTemplate && itemTemplate->Quality == quality)
-                    SellItem(player, item, itemTemplate, totalSellPrice, soldItems);
-            }
-        }
-    }
+    // equipped items: never in bulk sells; only "Sell individual..." with a per-item confirm
 
     // check in Bank
-    if (GetSearchBank())
+    if (Feature(player, SI_FEAT_BANK))
     {
         for (uint8 i = BANK_SLOT_ITEM_START; i < BANK_SLOT_ITEM_END; i++)
         {
@@ -240,7 +327,7 @@ bool ModUtils::SellItemsOfQuality(Player* player, uint32 quality)
     }
 
     // check in Bank bags
-    if (GetSearchBankBags())
+    if (Feature(player, SI_FEAT_BANK_BAGS))
     {
         for (uint8 i = BANK_SLOT_BAG_START; i < BANK_SLOT_BAG_END; i++)
         {
@@ -382,6 +469,18 @@ bool ModUtils::SellItem(Player* player, Creature* creature, Item* item) const
 {
     const ItemTemplate* itemTemplate = item->GetTemplate();
     const ObjectGuid itemguid = item->GetGUID();
+
+    // enforced again here, not only in the menu (a forged gossip action sells nothing)
+    if (IsEquippedItem(item) && !Feature(player, SI_FEAT_EQUIPPED))
+    {
+        player->SendSellError(SELL_ERR_CANT_SELL_ITEM, creature, itemguid, 0);
+        return false;
+    }
+    if (itemTemplate->Class == ITEM_CLASS_QUEST && !Feature(player, SI_FEAT_QUEST_ITEMS))
+    {
+        player->SendSellError(SELL_ERR_CANT_SELL_ITEM, creature, itemguid, 0);
+        return false;
+    }
 
     if (itemTemplate->SellPrice <= 0)
     {
